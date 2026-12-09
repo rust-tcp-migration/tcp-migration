@@ -3,6 +3,7 @@ use nix::sys::socket::ControlMessageOwned;
 use nix::sys::socket::MsgFlags;
 use nix::sys::socket::recvmsg;
 use nix::sys::socket::sendmsg;
+use std::collections::LinkedList;
 use std::env;
 use std::io::IoSlice;
 use std::io::IoSliceMut;
@@ -14,6 +15,8 @@ use tokio::net::UnixListener;
 use tokio::net::UnixStream;
 use tokio::process::Command;
 use tokio::signal::unix::{SignalKind, signal};
+use tokio::sync::broadcast::Sender;
+use tokio::sync::oneshot::Receiver;
 use tokio::time::{Instant, sleep};
 
 fn get_socket_dir() -> String {
@@ -25,17 +28,37 @@ fn get_socket_dir() -> String {
     current_path.display().to_string()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum LibCommand {
+    StopListen = 1,
+}
+
 pub async fn wait_signal(
+    tx: Sender<LibCommand>,
     stream_store: StreamPairStore,
-) -> Result<(), Box<dyn std::error::Error + Send>> {
+) -> Result<(), LibError> {
     let mut stream = signal(SignalKind::user_defined1()).unwrap();
 
     loop {
         let ss = Arc::clone(&stream_store);
         stream.recv().await;
         println!("Got signal and performing migration");
-        launch_process(ss).await;
+        let _ = tx.send(LibCommand::StopListen);
+        match launch_process(ss).await {
+            Ok(()) => return Ok(()),
+            Err(LibError::LaunchError) => {
+                eprintln!("There was an error launching new process");
+                continue;
+            }
+        }
     }
+}
+
+pub fn drop_listener(rx: Receiver<String>, f: fn()) {
+    // tokio::try_join!(
+    //     f
+    // )
 }
 
 pub async fn migrate() -> Vec<RawFd> {
@@ -70,7 +93,11 @@ pub async fn migrate() -> Vec<RawFd> {
     }
 }
 
-async fn launch_process(stream_store: StreamPairStore) {
+pub enum LibError {
+    LaunchError,
+}
+
+pub async fn launch_process(stream_store: StreamPairStore) -> Result<(), LibError> {
     use std::os::unix::net::UnixListener;
     let current_path = env::current_dir().expect("There was an error");
 
@@ -116,16 +143,57 @@ async fn launch_process(stream_store: StreamPairStore) {
     }
 
     std::fs::remove_file(get_socket_dir()).unwrap();
+    Ok(())
 }
 
 pub type StreamPairStore = Arc<Mutex<Vec<StreamPair>>>;
+pub type SnapshotStore = Arc<Mutex<LinkedList<Snapshot>>>;
 
 pub fn create_stream_store() -> StreamPairStore {
     let store: Arc<Mutex<Vec<StreamPair>>> = Arc::new(Mutex::new(vec![]));
     store
 }
 
+pub fn new_snapshot_store() -> SnapshotStore {
+    Arc::new(Mutex::new(LinkedList::new()))
+}
+
+type SnapshotVersion = u8;
+type SnapshotId = u64;
+
 pub struct StreamPair {
     pub downstream: RawFd,
     pub upstream: RawFd,
+}
+
+impl StreamPair {
+    fn new(downstream: RawFd, upstream: RawFd) -> Self {
+        StreamPair {
+            downstream,
+            upstream,
+        }
+    }
+}
+
+pub struct Snapshot {
+    pub id: SnapshotId,
+    pub version: SnapshotVersion,
+    pub stream_pair: StreamPair,
+    pub data: Vec<u8>,
+}
+
+impl Snapshot {
+    fn new(
+        id: SnapshotId,
+        version: SnapshotVersion,
+        stream_pair: StreamPair,
+        data: Vec<u8>,
+    ) -> Self {
+        Snapshot {
+            id,
+            version,
+            stream_pair,
+            data,
+        }
+    }
 }
