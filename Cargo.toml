@@ -6,3 +6,4 @@ edition = "2024"
 [dependencies]
 tokio = { version = "1", features = ["signal", "rt", "net"]}
 nix = { version = "0.31", features = ["socket", "uio"]}
+uuid = { version = "1.29", features = ["v4"]}
