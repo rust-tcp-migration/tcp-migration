@@ -1,20 +1,19 @@
-use nix::sys::socket::CmsgIterator;
 use nix::sys::socket::ControlMessage;
 use nix::sys::socket::ControlMessageOwned;
-use nix::sys::socket::IoSliceIterator;
 use nix::sys::socket::MsgFlags;
 use nix::sys::socket::recvmsg;
 use nix::sys::socket::sendmsg;
-use std::cmp;
 use std::collections::LinkedList;
 use std::env;
 use std::io::IoSlice;
 use std::io::IoSliceMut;
+use std::io::Read;
+use std::io::Write;
 use std::os::fd::AsRawFd;
 use std::os::fd::RawFd;
 use std::os::unix::net::UnixStream;
 use std::sync::LazyLock;
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use std::time::Duration;
 use tokio::process::Command;
 use tokio::signal::unix::{SignalKind, signal};
@@ -23,8 +22,6 @@ use tokio::sync::broadcast::Receiver;
 use tokio::sync::broadcast::Sender;
 use tokio::time::{Instant, sleep};
 use uuid::Uuid;
-
-const packet_size: usize = 4096;
 
 fn get_socket_dir() -> String {
     let mut current_path = env::current_dir().expect("There was an error");
@@ -39,6 +36,8 @@ fn get_socket_dir() -> String {
 #[repr(u8)]
 pub enum LibCommand {
     StopListen = 1,
+    StopConnections = 2,
+    StopWorking = 3,
 }
 
 pub async fn wait_signal() -> Result<(), LibError> {
@@ -59,10 +58,14 @@ pub async fn wait_signal() -> Result<(), LibError> {
     }
 }
 
-pub async fn migrate() -> Vec<RawFd> {
+fn ack(stream: &mut UnixStream) {
+    let _ = stream.write_all(CONTINUE_MSG);
+}
+
+pub async fn migrate() {
     let deadline = Instant::now() + Duration::from_secs(5);
 
-    let stream = loop {
+    let mut stream = loop {
         match UnixStream::connect(get_socket_dir()) {
             Ok(stream) => break stream,
             Err(_) => println!("[TCP_MIGRATION] can't connect to socket"),
@@ -75,52 +78,8 @@ pub async fn migrate() -> Vec<RawFd> {
 
     println!("[TCP_MIGRATION] Nice, finally connected to proxy");
 
-    let stream_fd = stream.as_raw_fd();
-
-    let stream_pair = StreamPair::new(0, 0);
-    let data = vec![];
-    let mut snapshot = Snapshot::new(0, stream_pair, data);
-
-    loop {
-        let mut rbuf = [0u8; packet_size];
-        let flags = MsgFlags::empty();
-        let mut iov = [IoSliceMut::new(&mut rbuf)];
-        let mut cmsg = nix::cmsg_space!([RawFd; 2]);
-
-        let msg = recvmsg::<()>(stream.as_raw_fd(), &mut iov, Some(&mut cmsg), flags).unwrap();
-        let mut cmsgs = msg.cmsgs().unwrap();
-
-        match cmsgs.next() {
-            Some(ControlMessageOwned::ScmRights(fds)) => {
-                if fds.len() != 2 {
-                    panic!("Not enough file descriptors");
-                }
-
-                snapshot.stream_pair.downstream = fds[0];
-                snapshot.stream_pair.upstream = fds[1];
-            }
-            _ => println!("Normal packet"),
-        };
-
-        Store::add(snapshot);
-    }
-}
-
-fn read_message(stream_fd: i32) -> Vec<i32> {
-    let mut buf = [0u8; packet_size];
-    let flags = MsgFlags::empty();
-    let mut iov = [IoSliceMut::new(&mut buf)];
-    let mut cmsg = nix::cmsg_space!([RawFd; 2]);
-
-    let msg = recvmsg::<()>(stream_fd, &mut iov, Some(&mut cmsg), flags).unwrap();
-    let mut cmsgs = msg.cmsgs().unwrap();
-
-    let fds = match cmsgs.next() {
-        Some(ControlMessageOwned::ScmRights(fds)) => fds,
-        _ => vec![],
-    };
-
-    return fds;
+    Store::recv_store(&mut stream);
+    ack(&mut stream);
 }
 
 pub enum LibError {
@@ -149,11 +108,21 @@ pub async fn launch_process() -> Result<(), LibError> {
     let listener = UnixListener::bind(get_socket_dir()).unwrap();
 
     match listener.accept() {
-        Ok((stream, _addr)) => Store::send_store(stream),
+        Ok((mut stream, _addr)) => {
+            Store::send_store(&mut stream);
+            let mut buf = [0_u8; CONTINUE_MSG.len()];
+            let _res = stream.read_exact(&mut buf);
+            println!(
+                "Received the meessage: {}",
+                String::from_utf8(buf.to_vec()).unwrap()
+            );
+        }
         Err(_) => {
             eprintln!("Can't establish connection with new proxy process");
         }
     }
+
+    let _ = LibSignal::send_signal(LibCommand::StopConnections);
 
     std::fs::remove_file(get_socket_dir()).unwrap();
     Ok(())
@@ -162,6 +131,7 @@ pub async fn launch_process() -> Result<(), LibError> {
 type SnapshotVersion = u64;
 type SnapshotId = uuid::Uuid;
 
+#[derive(Debug, Clone)]
 pub struct StreamPair {
     pub downstream: RawFd,
     pub upstream: RawFd,
@@ -176,6 +146,7 @@ impl StreamPair {
     }
 }
 
+#[derive(Debug, Clone)]
 pub struct Snapshot {
     pub id: SnapshotId,
     pub version: SnapshotVersion,
@@ -197,6 +168,8 @@ impl Snapshot {
 }
 
 pub struct Store;
+const STORE_SEND_MSG: &[u8; 40] = b"Requires sending some data or won't work";
+const CONTINUE_MSG: &[u8; 8] = b"continue";
 
 static STORE: LazyLock<Mutex<LinkedList<Snapshot>>> =
     LazyLock::new(|| Mutex::new(LinkedList::<Snapshot>::new()));
@@ -234,54 +207,123 @@ impl SignalT for LibSignal {
 pub trait StoreT {
     fn add(snapshot: Snapshot) -> Result<(), ()>;
     fn remove(snapshot_id: SnapshotId) -> Option<Snapshot>;
-    fn get(id: SnapshotId);
+    fn get(id: SnapshotId) -> Option<Vec<u8>>;
     fn modify<F: FnOnce(&mut Snapshot)>(id: SnapshotId, f: F);
 }
 
 impl Store {
-    fn send_store(stream: UnixStream) {
+    fn send_store(stream: &mut UnixStream) {
         let store = &*STORE;
         let store = store.lock().unwrap();
+        let snapshots = store.len();
 
+        let _res = stream.write_all(&snapshots.to_ne_bytes());
+
+        let stream_fd = stream.as_raw_fd();
         for snapshot in store.iter() {
             let mut fds = [0; 2];
             fds[0] = snapshot.stream_pair.downstream;
             fds[1] = snapshot.stream_pair.upstream;
             let control = [ControlMessage::ScmRights(&fds)];
 
-            let mut data: Vec<u8> = vec![];
-            data.extend_from_slice(&snapshot.id.into_bytes());
-            data.extend_from_slice(&snapshot.version.to_ne_bytes());
-            data.extend_from_slice(&snapshot.data);
+            let sent = sendmsg::<()>(
+                stream_fd,
+                &[IoSlice::new(STORE_SEND_MSG)],
+                &control,
+                MsgFlags::empty(),
+                None,
+            );
 
-            let slices = (data.len() as f64) / (packet_size as f64);
-            let slices = slices.ceil() as usize;
-
-            let mut i = 0;
-            while i < slices {
-                let b = packet_size * i;
-                let t = packet_size * (i + 1);
-                let t = cmp::min(t, data.len());
-                let binary_data = IoSlice::new(&data[b..t]);
-                let _sent = match i {
-                    0 => sendmsg::<()>(
-                        stream.as_raw_fd(),
-                        &[binary_data],
-                        &control,
-                        MsgFlags::empty(),
-                        None,
-                    ),
-                    _ => sendmsg::<()>(
-                        stream.as_raw_fd(),
-                        &[binary_data],
-                        &[ControlMessage::ScmRights(&[])],
-                        MsgFlags::empty(),
-                        None,
-                    ),
-                };
-                i += 1;
-            }
+            match sent {
+                Ok(val) => println!("{} bytes were written", val),
+                Err(err) => println!("Following error: {}", err),
+            };
         }
+
+        for snapshot in store.iter() {
+            let _res = stream.write_all(&snapshot.id.into_bytes());
+            let _res = stream.write_all(&snapshot.version.to_ne_bytes());
+            let _res = stream.write_all(&snapshot.data.len().to_ne_bytes());
+            let _res = stream.write_all(&snapshot.data);
+        }
+    }
+
+    fn recv_store(stream: &mut UnixStream) {
+        let mut buf = [0_u8; (usize::BITS / 8) as usize];
+        let _res = stream.read_exact(&mut buf);
+        let n_snapshots = usize::from_ne_bytes(buf);
+
+        let stream_fd = stream.as_raw_fd();
+        let mut i = 0;
+        while i < n_snapshots {
+            let mut buf = [0_u8; STORE_SEND_MSG.len()];
+            let flags = MsgFlags::empty();
+            let mut iov = [IoSliceMut::new(&mut buf)];
+            let mut cmsg = nix::cmsg_space!([RawFd; 2]);
+
+            let msg = recvmsg::<()>(stream_fd, &mut iov, Some(&mut cmsg), flags).unwrap();
+            let mut cmsgs = msg.cmsgs().unwrap();
+
+            match cmsgs.next() {
+                Some(ControlMessageOwned::ScmRights(fds)) => {
+                    if fds.len() != 2 {
+                        panic!("Not enough file descriptors");
+                    }
+                    let stream_pair = StreamPair::new(0, 0);
+                    let mut snapshot = Snapshot::new(0, stream_pair, vec![]);
+                    snapshot.stream_pair.downstream = fds[0];
+                    snapshot.stream_pair.upstream = fds[1];
+                    let _ = Store::add(snapshot);
+                }
+                _ => eprintln!("This should not happen"),
+            };
+            i += 1;
+        }
+
+        let store = &*STORE;
+        let mut store = store.lock().unwrap();
+
+        for snapshot in store.iter_mut() {
+            let mut id = [0_u8; 16];
+            let _res = stream.read_exact(&mut id);
+            let id = SnapshotId::from_bytes(id);
+
+            let mut version = [0_u8; (SnapshotVersion::BITS / 8) as usize];
+            let _res = stream.read_exact(&mut version);
+            let version = SnapshotVersion::from_ne_bytes(version);
+
+            let mut data_len = [0_u8; (usize::BITS / 8) as usize];
+            let _res = stream.read_exact(&mut data_len);
+            let data_len = usize::from_ne_bytes(data_len);
+
+            let mut data: Vec<u8> = Vec::with_capacity(data_len);
+            data.resize(data_len, 0);
+            let _res = stream.read_exact(&mut data);
+
+            snapshot.id = id;
+            snapshot.version = version;
+            snapshot.data = data;
+        }
+    }
+
+    pub async fn execute<F, Fut>(f: F)
+    where
+        F: Fn(&mut Snapshot) -> Fut,
+        Fut: Future<Output = ()>,
+    {
+        let store = &*STORE;
+        let mut store = store.lock().unwrap();
+        for snapshot in store.iter_mut() {
+            f(snapshot).await;
+        }
+    }
+
+    pub fn get_snapshots() -> LinkedList<Snapshot> {
+        let store = &*STORE;
+        let mut store = store.lock().unwrap();
+        let snapshots = store.iter().map(|s| s.to_owned()).collect();
+        store.clear();
+        snapshots
     }
 }
 
@@ -300,8 +342,21 @@ impl StoreT for Store {
         removed.next()
     }
 
-    fn get(snapshot_id: SnapshotId) {
-        todo!()
+    fn get(snapshot_id: SnapshotId) -> Option<Vec<u8>> {
+        let store = &*STORE;
+        let mut store = store.lock().unwrap();
+        let val = store.iter_mut().find(|snapshot| snapshot.id == snapshot_id);
+        match val {
+            Some(snapshot) => {
+                let data = snapshot.data.to_vec();
+                snapshot.data.clear();
+                Some(data)
+            }
+            _ => {
+                eprintln!("The snapshot was not found!");
+                None
+            }
+        }
     }
 
     fn modify<F: FnOnce(&mut Snapshot)>(snapshot_id: SnapshotId, f: F) {
